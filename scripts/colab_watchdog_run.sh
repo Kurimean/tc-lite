@@ -64,14 +64,12 @@ if os.path.isdir("/content/tc-lite"):
 else:
     run_stream(["git", "clone", "https://github.com/Kurimean/tc-lite.git", "/content/tc-lite"])
 
-run_stream([sys.executable, "-m", "pip", "install", "-q", "-U", "transformers>=4.48.0", "accelerate"])
-
 env = os.environ.copy()
 env["PYTHONPATH"] = "/content/tc-lite"
 env["HF_HOME"] = "/content/hf_cache"
 
 print("=== 1. Running Unit Tests ===", flush=True)
-run_stream([sys.executable, "-m", "unittest", "-v", "tests/test_tc_lite.py"], cwd="/content/tc-lite", env=env)
+run_stream([sys.executable, "-m", "unittest", "discover", "-s", "tests", "-v"], cwd="/content/tc-lite", env=env)
 
 print("=== 2. Running 4-Way Multi-Hop Benchmark ===", flush=True)
 run_stream([

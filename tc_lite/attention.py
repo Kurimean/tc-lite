@@ -1,15 +1,28 @@
-"""Compiled block-sparse decode attention with zero-copy Virtual RoPE."""
+"""Compiled block-sparse decode attention with epoch-cached sub-KV and fused SDPA.
+
+Performance architecture:
+  - Canonical KV (k_full, v_full) is NEVER modified (preserves lossless fallback).
+  - Once every `refresh_interval` decode steps, we select the GQA-shared Working Set
+    blocks, gather them ONCE into a compact contiguous `(k_sub, v_sub)` buffer, and
+    (on late layers) apply Virtual RoPE compaction `+delta_b` ONCE to `k_sub`.
+  - On all intermediate decode steps, we simply append the 1 new token to `(k_sub, v_sub)`
+    and run a single fused `F.scaled_dot_product_attention` kernel — zero per-token
+    `torch.gather` and zero `einsum` overhead!
+"""
 
 from __future__ import annotations
 
 import math
-from typing import Tuple
 import torch
 import torch.nn.functional as F
 
 from tc_lite.cache import TCLiteCache, LayerWorkingSet
 from tc_lite.config import TCLiteConfig
-from tc_lite.rope import apply_virtual_rope_to_query, compute_block_virtual_deltas
+from tc_lite.rope import (
+    compute_block_virtual_deltas,
+    compute_rope_cos_sin,
+    rotate_half,
+)
 
 
 def select_working_set_blocks(
@@ -18,17 +31,12 @@ def select_working_set_blocks(
     layer_idx: int,
     cfg: TCLiteConfig,
 ) -> torch.Tensor:
-    """Select sorted block indices [B, H_kv, K_sel] for the current decode step.
-
-    Uses GQA-shared block selection (all query heads in a KV group vote together)
-    so the gathered KV tensor is genuinely smaller in HBM bandwidth.
-    """
+    """Select sorted block indices [B, H_kv, K_sel] for the current decode epoch."""
     summary = cache.summaries[layer_idx]
     assert summary is not None
     bsz, h_kv, n_blk, dim = summary.mean_k.shape
     device = q.device
 
-    # Always protect sink blocks and recent blocks
     n_sink = min(cfg.sink_blocks, n_blk)
     n_recent = min(cfg.recent_blocks, max(0, n_blk - n_sink))
     middle_start = n_sink
@@ -43,7 +51,6 @@ def select_working_set_blocks(
             .contiguous()
         )
 
-    # Compute middle budget
     k_mid = max(cfg.min_middle_blocks, int(math.ceil(n_middle * cfg.budget_ratio)))
     if cfg.max_middle_blocks is not None:
         k_mid = min(k_mid, cfg.max_middle_blocks)
@@ -57,15 +64,13 @@ def select_working_set_blocks(
             .contiguous()
         )
 
-    # q: [B, H_q, 1, D] -> group into [B, H_kv, G, D]
     h_q = q.shape[1]
     g = h_q // h_kv
     q_grp = q.squeeze(2).view(bsz, h_kv, g, dim)
 
-    mid_mean = summary.mean_k[:, :, middle_start:middle_end, :]  # [B, H_kv, n_mid, D]
+    mid_mean = summary.mean_k[:, :, middle_start:middle_end, :]
     scale = 1.0 / math.sqrt(dim)
 
-    # Mean-key score averaged across GQA group heads: [B, H_kv, n_mid]
     mean_scores = torch.einsum("bhgd,bhnd->bhgn", q_grp, mid_mean).amax(dim=2) * scale
 
     if cfg.score_mode == "mean":
@@ -73,88 +78,169 @@ def select_working_set_blocks(
     else:
         mid_min = summary.min_k[:, :, middle_start:middle_end, :]
         mid_max = summary.max_k[:, :, middle_start:middle_end, :]
-        # Quest-style upper bound: sum_d max(q_d * min_d, q_d * max_d)
-        # Compute via group mean query for O(B * H_kv * n_mid * D) speed
-        q_bar = q_grp.mean(dim=2, keepdim=True)  # [B, H_kv, 1, D]
-        prod_min = q_bar * mid_min
-        prod_max = q_bar * mid_max
-        quest_scores = torch.maximum(prod_min, prod_max).sum(dim=-1) * scale
-
+        q_bar = q_grp.mean(dim=2, keepdim=True)
+        quest_scores = torch.maximum(q_bar * mid_min, q_bar * mid_max).sum(dim=-1) * scale
         if cfg.score_mode == "quest":
             scores = quest_scores
         else:
             w = cfg.hybrid_quest_weight
             scores = (1.0 - w) * mean_scores + w * quest_scores
 
-    # Top-K middle blocks per (B, H_kv)
     top_rel = torch.topk(scores, k=k_mid, dim=-1, largest=True, sorted=False).indices
-    top_mid = top_rel + middle_start  # [B, H_kv, k_mid]
+    top_mid = top_rel + middle_start
 
     parts = []
     if n_sink > 0:
-        sink_ids = (
+        parts.append(
             torch.arange(0, n_sink, device=device, dtype=torch.long)
             .view(1, 1, n_sink)
             .expand(bsz, h_kv, n_sink)
         )
-        parts.append(sink_ids)
     parts.append(top_mid)
     if n_recent > 0:
-        rec_ids = (
+        parts.append(
             torch.arange(middle_end, n_blk, device=device, dtype=torch.long)
             .view(1, 1, n_recent)
             .expand(bsz, h_kv, n_recent)
         )
-        parts.append(rec_ids)
 
     selected = torch.cat(parts, dim=-1)
     selected, _ = torch.sort(selected, dim=-1)
     return selected
 
 
-def get_or_refresh_working_set(
+def _build_epoch_sub_kv(
+    selected_blocks: torch.Tensor,
+    k_full: torch.Tensor,
+    v_full: torch.Tensor,
+    block_size: int,
+    use_virtual_rope: bool,
+    alpha: float,
+    inv_freq: torch.Tensor,
+    attention_scaling: float,
+) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """Gather selected blocks ONCE per epoch and optionally apply Virtual RoPE to k_sub.
+
+    Returns contiguous (k_sub, v_sub) of shape [B, H_kv, L_sub, D] with NO duplicate
+    padding tokens, ready for direct fused SDPA.
+    """
+    bsz, h_kv, seq_len, dim = k_full.shape
+    k_sel = selected_blocks.shape[-1]
+    n_blk = (seq_len + block_size - 1) // block_size
+    last_blk_id = n_blk - 1
+    rem = seq_len - last_blk_id * block_size  # 1..block_size
+
+    # Because recent_blocks >= 1, the last selected block is always last_blk_id.
+    # Full blocks are selected_blocks[..., :-1]; tail block has `rem` valid tokens.
+    has_prefix = k_sel > 1
+    k_parts = []
+    v_parts = []
+
+    if use_virtual_rope and k_sel < n_blk:
+        deltas = compute_block_virtual_deltas(
+            selected_block_ids=selected_blocks,
+            total_blocks=n_blk,
+            block_size=block_size,
+            alpha=alpha,
+        )
+    else:
+        deltas = None
+
+    if has_prefix:
+        prefix_blocks = selected_blocks[:, :, :-1]  # [B, H_kv, K_sel-1]
+        k_pre = prefix_blocks.shape[-1]
+        offsets = torch.arange(block_size, device=k_full.device, dtype=torch.long).view(
+            1, 1, 1, block_size
+        )
+        tok_ids = (prefix_blocks.unsqueeze(-1) * block_size + offsets).reshape(
+            bsz, h_kv, k_pre * block_size, 1
+        ).expand(-1, -1, -1, dim)
+
+        k_gathered = torch.gather(k_full, dim=2, index=tok_ids)
+        v_gathered = torch.gather(v_full, dim=2, index=tok_ids)
+
+        if deltas is not None:
+            # Apply R(+delta_b) ONCE to the compact gathered copy (Canonical k_full untouched)
+            cos, sin = compute_rope_cos_sin(
+                deltas[:, :, :-1], inv_freq, attention_scaling=attention_scaling
+            )
+            # [B, H_kv, K_pre, 1, D]
+            cos = cos.unsqueeze(3)
+            sin = sin.unsqueeze(3)
+            k_blk_view = k_gathered.view(bsz, h_kv, k_pre, block_size, dim).float()
+            k_rot = (k_blk_view * cos + rotate_half(k_blk_view) * sin).to(dtype=k_full.dtype)
+            k_gathered = k_rot.reshape(bsz, h_kv, k_pre * block_size, dim)
+
+        k_parts.append(k_gathered)
+        v_parts.append(v_gathered)
+
+    # Tail block (always has delta == 0, no rotation needed)
+    tail_start = last_blk_id * block_size
+    k_parts.append(k_full[:, :, tail_start:seq_len, :])
+    v_parts.append(v_full[:, :, tail_start:seq_len, :])
+
+    k_sub = torch.cat(k_parts, dim=2).contiguous()
+    v_sub = torch.cat(v_parts, dim=2).contiguous()
+    return k_sub, v_sub, int(k_sub.shape[2])
+
+
+def get_or_update_working_set(
     q: torch.Tensor,
+    k_full: torch.Tensor,
+    v_full: torch.Tensor,
     cache: TCLiteCache,
     layer_idx: int,
     cfg: TCLiteConfig,
-) -> torch.Tensor:
-    """Return cached working-set block IDs, refreshing every `refresh_interval` steps."""
-    summary = cache.summaries[layer_idx]
-    assert summary is not None
-    n_blk = summary.mean_k.shape[2]
+    use_virtual_rope: bool,
+    inv_freq: torch.Tensor,
+    attention_scaling: float,
+) -> LayerWorkingSet:
+    """Return epoch-cached contiguous (k_sub, v_sub), refreshing every `refresh_interval` steps."""
+    seq_len = k_full.shape[2]
+    n_blk = (seq_len + cfg.block_size - 1) // cfg.block_size
     plan = cache.plans[layer_idx]
 
     need_refresh = (
         plan is None
         or (cache.decode_step - plan.created_at_step) >= cfg.refresh_interval
-        or n_blk > plan.total_blocks_at_plan + 1
+        or seq_len < plan.synced_seq_len
     )
+
     if need_refresh:
         sel = select_working_set_blocks(q, cache, layer_idx, cfg)
-        cache.plans[layer_idx] = LayerWorkingSet(
+        k_sub, v_sub, valid_len = _build_epoch_sub_kv(
+            selected_blocks=sel,
+            k_full=k_full,
+            v_full=v_full,
+            block_size=cfg.block_size,
+            use_virtual_rope=use_virtual_rope,
+            alpha=cfg.virtual_rope_alpha,
+            inv_freq=inv_freq,
+            attention_scaling=attention_scaling,
+        )
+        plan = LayerWorkingSet(
             selected_block_ids=sel,
+            k_sub=k_sub,
+            v_sub=v_sub,
+            valid_len=valid_len,
             total_blocks_at_plan=n_blk,
             created_at_step=cache.decode_step,
+            synced_seq_len=seq_len,
         )
+        cache.plans[layer_idx] = plan
         cache.plan_refreshes += 1
-        return sel
+        return plan
 
-    # If one new tail block appeared since last plan, ensure the new tail block is included
-    sel = plan.selected_block_ids
-    if n_blk > plan.total_blocks_at_plan:
-        new_tail = torch.full(
-            (sel.shape[0], sel.shape[1], 1),
-            n_blk - 1,
-            device=sel.device,
-            dtype=torch.long,
-        )
-        sel = torch.cat((sel, new_tail), dim=-1)
-        cache.plans[layer_idx] = LayerWorkingSet(
-            selected_block_ids=sel,
-            total_blocks_at_plan=n_blk,
-            created_at_step=plan.created_at_step,
-        )
-    return sel
+    # Fast incremental path: append only newly generated token(s) since last step
+    if seq_len > plan.synced_seq_len:
+        new_k = k_full[:, :, plan.synced_seq_len:seq_len, :]
+        new_v = v_full[:, :, plan.synced_seq_len:seq_len, :]
+        plan.k_sub = torch.cat((plan.k_sub, new_k), dim=2)
+        plan.v_sub = torch.cat((plan.v_sub, new_v), dim=2)
+        plan.valid_len = int(plan.k_sub.shape[2])
+        plan.synced_seq_len = seq_len
+
+    return plan
 
 
 def compiled_decode_attention(
@@ -167,22 +253,8 @@ def compiled_decode_attention(
     inv_freq: torch.Tensor,
     attention_scaling: float = 1.0,
 ) -> torch.Tensor:
-    """Execute single-token decode attention with block-sparse gather + optional Virtual RoPE.
-
-    Args:
-        q: [B, H_q, 1, D]
-        k_full: [B, H_kv, T, D]
-        v_full: [B, H_kv, T, D]
-        cache: TCLiteCache instance
-        layer_idx: Current transformer layer index
-        cfg: TCLiteConfig
-        inv_freq: [D // 2] RoPE inverse frequencies
-        attention_scaling: RoPE scaling factor
-
-    Returns:
-        attn_out: [B, H_q, 1, D] in q.dtype
-    """
-    bsz, h_q, q_len, dim = q.shape
+    """Execute single-token decode attention via fused SDPA over epoch-cached sub-KV."""
+    _, h_q, q_len, _ = q.shape
     _, h_kv, seq_len, _ = k_full.shape
     assert q_len == 1, "compiled_decode_attention expects single-token decode (q_len == 1)"
 
@@ -190,7 +262,6 @@ def compiled_decode_attention(
     sparse_start = cfg.resolved_sparse_start_layer(cache.num_layers)
     rope_start = cfg.resolved_rope_start_layer(cache.num_layers)
 
-    # Dense path if forced (fallback), sequence too short, or early dense layer
     if (
         cache.force_dense
         or cfg.mode == "dense"
@@ -203,65 +274,22 @@ def compiled_decode_attention(
         v_rep = v_full.repeat_interleave(g, dim=1) if g > 1 else v_full
         return F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=False)
 
-    # 1. Get amortized Working Set block IDs: [B, H_kv, K_sel]
-    selected_blocks = get_or_refresh_working_set(q, cache, layer_idx, cfg)
-    k_sel = selected_blocks.shape[-1]
-    blk = cfg.block_size
-    n_blk = (seq_len + blk - 1) // blk
-
-    # Track real KV read ratio
-    approx_sel_tokens = min(seq_len, k_sel * blk)
-    cache.kv_read_tokens_total += approx_sel_tokens
-    cache.kv_possible_tokens_total += seq_len
-
-    # 2. Gather ONLY the selected blocks' token indices: [B, H_kv, K_sel, blk]
-    offsets = torch.arange(blk, device=q.device, dtype=torch.long).view(1, 1, 1, blk)
-    tok_ids = selected_blocks.unsqueeze(-1) * blk + offsets  # [B, H_kv, K_sel, blk]
-    valid_mask = tok_ids < seq_len
-    tok_ids_clamped = tok_ids.clamp(max=seq_len - 1)
-
-    flat_ids = tok_ids_clamped.view(bsz, h_kv, k_sel * blk, 1).expand(-1, -1, -1, dim)
-    k_gathered = torch.gather(k_full, dim=2, index=flat_ids).view(bsz, h_kv, k_sel, blk, dim)
-    v_gathered = torch.gather(v_full, dim=2, index=flat_ids).view(bsz, h_kv, k_sel, blk, dim)
-
-    # 3. Compute attention logits (with or without zero-copy Virtual RoPE)
-    q_grp = q.squeeze(2).view(bsz, h_kv, g, dim)  # [B, H_kv, G, D]
-    scale = 1.0 / math.sqrt(dim)
-
-    use_virtual_rope = (
-        layer_idx >= rope_start
-        and cfg.virtual_rope_alpha > 0.0
-        and k_sel < n_blk
+    use_virtual_rope = layer_idx >= rope_start and cfg.virtual_rope_alpha > 0.0
+    plan = get_or_update_working_set(
+        q=q,
+        k_full=k_full,
+        v_full=v_full,
+        cache=cache,
+        layer_idx=layer_idx,
+        cfg=cfg,
+        use_virtual_rope=use_virtual_rope,
+        inv_freq=inv_freq,
+        attention_scaling=attention_scaling,
     )
 
-    if use_virtual_rope:
-        # deltas: [B, H_kv, K_sel]
-        deltas = compute_block_virtual_deltas(
-            selected_block_ids=selected_blocks,
-            total_blocks=n_blk,
-            block_size=blk,
-            alpha=cfg.virtual_rope_alpha,
-        )
-        # Rotate ONLY query q once per selected block -> [B, H_kv, G, K_sel, D]
-        q_rot = apply_virtual_rope_to_query(
-            q=q_grp,
-            deltas=deltas,
-            inv_freq=inv_freq,
-            attention_scaling=attention_scaling,
-        )
-        # Dot product per block: [B, H_kv, G, K_sel, blk]
-        attn_logits = torch.einsum("bhgkd,bhktd->bhgkt", q_rot, k_gathered) * scale
-    else:
-        attn_logits = torch.einsum("bhgd,bhktd->bhgkt", q_grp, k_gathered) * scale
+    cache.kv_read_tokens_total += plan.valid_len
+    cache.kv_possible_tokens_total += seq_len
 
-    # Mask out padded positions in the final partial block
-    if not bool(valid_mask.all()):
-        attn_logits = attn_logits.masked_fill(~valid_mask.unsqueeze(2), float("-inf"))
-
-    # Softmax in float32 for numerical stability
-    attn_probs = F.softmax(attn_logits.view(bsz, h_kv, g, k_sel * blk), dim=-1, dtype=torch.float32)
-    attn_probs = attn_probs.to(dtype=v_gathered.dtype)
-
-    v_flat = v_gathered.view(bsz, h_kv, k_sel * blk, dim)
-    out = torch.einsum("bhgl,bhld->bhgd", attn_probs, v_flat)
-    return out.reshape(bsz, h_q, 1, dim)
+    k_rep = plan.k_sub.repeat_interleave(g, dim=1) if g > 1 else plan.k_sub
+    v_rep = plan.v_sub.repeat_interleave(g, dim=1) if g > 1 else plan.v_sub
+    return F.scaled_dot_product_attention(q, k_rep, v_rep, is_causal=False)

@@ -21,11 +21,20 @@ class BlockSummary:
 
 @dataclass
 class LayerWorkingSet:
-    """Cached working-set selection reused across `refresh_interval` decode steps."""
+    """Cached contiguous sub-KV working set reused across `refresh_interval` decode steps.
+
+    Building (k_sub, v_sub) once per epoch (with optional Virtual RoPE applied to the
+    small gathered copy while keeping Canonical KV untouched) lets every decode step
+    run a single fused `F.scaled_dot_product_attention` kernel with zero gather overhead.
+    """
 
     selected_block_ids: torch.Tensor  # [B, H_kv, K_sel] sorted ascending
+    k_sub: torch.Tensor               # [B, H_kv, L_sub, D] contiguous (optionally RoPE-compacted)
+    v_sub: torch.Tensor               # [B, H_kv, L_sub, D] contiguous
+    valid_len: int                    # number of valid tokens currently in k_sub/v_sub
     total_blocks_at_plan: int
     created_at_step: int
+    synced_seq_len: int               # canonical seq_len already reflected in k_sub/v_sub
 
 
 class TCLiteCache:

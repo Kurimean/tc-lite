@@ -32,14 +32,14 @@ class TestTCLite(unittest.TestCase):
 
         # Method A: rotate query by -delta (TC-Lite zero-copy path)
         q_rot = apply_virtual_rope_to_query(q, deltas, inv_freq)
-        scores_q_rot = torch.einsum("bhgkd,bhkbd->bhgkb", q_rot, k)
+        scores_q_rot = torch.einsum("bhgkd,bhktd->bhgkt", q_rot, k)
 
         # Method B: explicitly rotate keys by +delta (reference)
         cos, sin = compute_rope_cos_sin(deltas, inv_freq)
         cos = cos.unsqueeze(3)  # [B, H_kv, K_blk, 1, D]
         sin = sin.unsqueeze(3)
         k_rot = k * cos + rotate_half(k) * sin
-        scores_k_rot = torch.einsum("bhgd,bhkbd->bhgkb", q, k_rot)
+        scores_k_rot = torch.einsum("bhgd,bhktd->bhgkt", q, k_rot)
 
         max_err = (scores_q_rot - scores_k_rot).abs().max().item()
         self.assertLess(max_err, 1e-4, f"RoPE identity error too large: {max_err}")

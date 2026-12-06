@@ -250,9 +250,9 @@ def compiled_decode_attention(
             attention_scaling=attention_scaling,
         )
         # Dot product per block: [B, H_kv, G, K_sel, blk]
-        attn_logits = torch.einsum("bhgkd,bhkbd->bhgkb", q_rot, k_gathered) * scale
+        attn_logits = torch.einsum("bhgkd,bhktd->bhgkt", q_rot, k_gathered) * scale
     else:
-        attn_logits = torch.einsum("bhgd,bhkbd->bhgkb", q_grp, k_gathered) * scale
+        attn_logits = torch.einsum("bhgd,bhktd->bhgkt", q_grp, k_gathered) * scale
 
     # Mask out padded positions in the final partial block
     if not bool(valid_mask.all()):

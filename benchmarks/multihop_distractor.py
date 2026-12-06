@@ -132,15 +132,18 @@ def run_benchmark(
 ) -> Dict[str, dict]:
     os.makedirs(output_dir, exist_ok=True)
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    dtype = torch.bfloat16 if (device == "cuda" and torch.cuda.is_bf16_supported()) else (
-        torch.float16 if device == "cuda" else torch.float32
+    use_bf16 = (
+        device == "cuda"
+        and torch.cuda.get_device_capability(0)[0] >= 8
+        and torch.cuda.is_bf16_supported()
     )
+    dtype = torch.bfloat16 if use_bf16 else (torch.float16 if device == "cuda" else torch.float32)
 
     print(f"[TC-Lite] Loading {model_id} on {device} ({dtype})...")
     tokenizer = AutoTokenizer.from_pretrained(model_id)
     model = AutoModelForCausalLM.from_pretrained(
         model_id,
-        torch_dtype=dtype,
+        dtype=dtype,
         device_map="auto" if device == "cuda" else None,
     )
     if device != "cuda":

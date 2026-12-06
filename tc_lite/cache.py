@@ -141,9 +141,10 @@ class TCLiteCache:
         value_states: torch.Tensor,
         layer_idx: int,
         cache_kwargs: Optional[dict] = None,
+        **extra_kwargs: object,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """Append new K/V states [B, H_kv, T_new, D] to canonical cache and update summaries."""
-        del cache_kwargs
+        del cache_kwargs, extra_kwargs
         if self.key_cache[layer_idx] is None:
             self.key_cache[layer_idx] = key_states
             self.value_cache[layer_idx] = value_states
